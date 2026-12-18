@@ -171,6 +171,9 @@ func (m *Controller) provisionAction(ctx context.Context, rr *odhtypes.Reconcili
 	if _, missingIssuer := errors.AsType[claimerrors.IssuerNotFound](err); missingIssuer && provider.Spec.Type == infraApi.ProviderTypeInternal {
 		return m.keepPublishedClientCertificate(ctx, rr, obj, provider, err.Error())
 	}
+	if held, ok := errors.AsType[claimerrors.PublishedClientCertificateHeld](err); ok {
+		return m.finishHeldClientCertificateProvision(ctx, rr, obj, provider, provisioner, secret, held)
+	}
 	if certErr := m.finishClientCertificateProvision(ctx, rr, obj, provider, err); certErr != nil {
 		return certErr
 	}
@@ -253,6 +256,37 @@ func providerConditionBlocker(provider *infraApi.DatabaseProvider, conditionType
 	return condition.Reason, pendingMessage, false
 }
 
+func (m *Controller) finishHeldClientCertificateProvision(
+	ctx context.Context,
+	rr *odhtypes.ReconciliationRequest,
+	claim *infraApi.DatabaseClaim,
+	provider *infraApi.DatabaseProvider,
+	provisioner DatabaseProvisioner,
+	secret *corev1.Secret,
+	held claimerrors.PublishedClientCertificateHeld,
+) error {
+	if secret == nil {
+		return fmt.Errorf("held client certificate without published Secret")
+	}
+	if err := controllerutil.SetControllerReference(claim, secret, rr.Client.Scheme()); err != nil {
+		return fmt.Errorf("setting credentials Secret owner reference: %w", err)
+	}
+	if err := rr.AddResources(secret); err != nil {
+		return fmt.Errorf("adding credentials Secret to resources: %w", err)
+	}
+	if err := m.addClientCertificate(ctx, rr, claim, provider); err != nil {
+		return err
+	}
+	connection := provisioner.ConnectionStatus()
+	claim.Status.Database = connection.Database
+	claim.Status.Connection = connection
+	blocker := ""
+	if cause := held.Unwrap(); cause != nil {
+		blocker = cause.Error()
+	}
+	return m.requeuePublishedClientCertificate(rr, provisioner.ProviderConfig, blocker)
+}
+
 func (m *Controller) keepPublishedClientCertificate(
 	ctx context.Context, rr *odhtypes.ReconciliationRequest, claim *infraApi.DatabaseClaim, provider *infraApi.DatabaseProvider, blocker string,
 ) error {
@@ -261,10 +295,20 @@ func (m *Controller) keepPublishedClientCertificate(
 		err = fmt.Errorf("%s. Checking published credentials: %w", blocker, err)
 		return m.stopClientCertificateOutcome(rr, err, dbcontroller.ReasonClientCertificateIssuanceNotReady, false, false)
 	}
+	return m.requeuePublishedClientCertificate(rr, cfg, blocker)
+}
+
+func (m *Controller) requeuePublishedClientCertificate(
+	rr *odhtypes.ReconciliationRequest, cfg postgres.Config, blocker string,
+) error {
 	markTLS(rr, cfg)
+	message := "Published client credentials still connect while issuance is blocked"
+	if blocker != "" {
+		message = message + ": " + blocker
+	}
 	dbcontroller.MarkClaimProvisioned(rr, metav1.ConditionTrue,
 		conditions.WithReason(dbcontroller.ReasonUserProvisioned),
-		conditions.WithMessage("Published client credentials still connect while issuance is blocked"))
+		conditions.WithMessage(message))
 	return odherrors.NewRequeueAfterError(m.retryInterval())
 }
 
@@ -388,7 +432,7 @@ func (m *Controller) cleanupAction(ctx context.Context, rr *odhtypes.Reconciliat
 	if err != nil {
 		// Do not return StopError here: that would allow finalizer removal
 		// before cleanup finishes.
-		return fmt.Errorf("opening postgres client for provider %q: %w", provider.Name, err)
+		return m.failClaimCleanup(ctx, rr, fmt.Errorf("opening postgres client for provider %q: %w", provider.Name, err))
 	}
 	defer pgClient.Close()
 
@@ -399,7 +443,7 @@ func (m *Controller) cleanupAction(ctx context.Context, rr *odhtypes.Reconciliat
 
 	roleExists, err := postgres.RoleExists(ctx, pgClient, role)
 	if err != nil {
-		return fmt.Errorf("checking role %q existence: %w", role, err)
+		return m.failClaimCleanup(ctx, rr, fmt.Errorf("checking role %q existence: %w", role, err))
 	}
 	if roleExists {
 		if err := dbcontroller.ClearRoleOwnershipInDatabase(
@@ -410,13 +454,13 @@ func (m *Controller) cleanupAction(ctx context.Context, rr *odhtypes.Reconciliat
 			database,
 			role,
 		); err != nil {
-			return fmt.Errorf("clearing owned objects for role %q in database %q: %w", role, database, err)
+			return m.failClaimCleanup(ctx, rr, fmt.Errorf("clearing owned objects for role %q in database %q: %w", role, database, err))
 		}
 		if err := postgres.RevokeDatabasePrivileges(ctx, pgClient, database, role); err != nil {
-			return fmt.Errorf("revoking privileges from role %q on database %q: %w", role, database, err)
+			return m.failClaimCleanup(ctx, rr, fmt.Errorf("revoking privileges from role %q on database %q: %w", role, database, err))
 		}
 		if err := postgres.DropRole(ctx, pgClient, role); err != nil {
-			return fmt.Errorf("dropping role %q: %w", role, err)
+			return m.failClaimCleanup(ctx, rr, fmt.Errorf("dropping role %q: %w", role, err))
 		}
 	}
 
@@ -439,9 +483,27 @@ func (m *Controller) cleanupAction(ctx context.Context, rr *odhtypes.Reconciliat
 		return m.finishClaimCleanup(ctx, rr.Client, obj)
 	}
 	if err := postgres.DropDatabase(ctx, pgClient, database); err != nil {
-		return fmt.Errorf("dropping database %q: %w", database, err)
+		return m.failClaimCleanup(ctx, rr, fmt.Errorf("dropping database %q: %w", database, err))
 	}
 	return m.finishClaimCleanup(ctx, rr.Client, obj)
+}
+
+// failClaimCleanup records Provisioned=False with ReasonClaimCleanupFailed and
+// persists status before returning err. Deletion does not run ApplyStatus, so
+// the finalizer path must Status().Update itself or the blocker never appears
+// on a Terminating claim.
+func (m *Controller) failClaimCleanup(ctx context.Context, rr *odhtypes.ReconciliationRequest, err error) error {
+	dbcontroller.MarkClaimProvisioned(rr, metav1.ConditionFalse,
+		conditions.WithReason(dbcontroller.ReasonClaimCleanupFailed),
+		conditions.WithMessage(err.Error()))
+	claim, ok := rr.Instance.(*infraApi.DatabaseClaim)
+	if !ok {
+		return err
+	}
+	if statusErr := rr.Client.Status().Update(ctx, claim); statusErr != nil {
+		return fmt.Errorf("%w (also failed to report cleanup status: %v)", err, statusErr)
+	}
+	return err
 }
 
 func (m *Controller) finishClientCertificateProvision(
