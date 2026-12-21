@@ -274,9 +274,6 @@ func (m *Controller) finishHeldClientCertificateProvision(
 	if err := rr.AddResources(secret); err != nil {
 		return fmt.Errorf("adding credentials Secret to resources: %w", err)
 	}
-	if err := m.addClientCertificate(ctx, rr, claim, provider); err != nil {
-		return err
-	}
 	connection := provisioner.ConnectionStatus()
 	claim.Status.Database = connection.Database
 	claim.Status.Connection = connection
@@ -284,7 +281,13 @@ func (m *Controller) finishHeldClientCertificateProvision(
 	if cause := held.Unwrap(); cause != nil {
 		blocker = cause.Error()
 	}
-	return m.requeuePublishedClientCertificate(rr, provisioner.ProviderConfig, blocker)
+	// Mark the published-credential hold before Certificate apply so a
+	// transient addClientCertificate error still leaves Provisioned=True.
+	requeueErr := m.requeuePublishedClientCertificate(rr, provisioner.ProviderConfig, blocker)
+	if err := m.addClientCertificate(ctx, rr, claim, provider); err != nil {
+		return err
+	}
+	return requeueErr
 }
 
 func (m *Controller) keepPublishedClientCertificate(
@@ -407,7 +410,7 @@ func (m *Controller) cleanupAction(ctx context.Context, rr *odhtypes.Reconciliat
 	// Owns(Secret) is deferred, so deploy may not rely on GC alone. Always
 	// delete the credentials Secret once Postgres cleanup is done or skipped.
 	if obj.Status.Provider == "" {
-		return m.finishClaimCleanup(ctx, rr.Client, obj)
+		return m.finishClaimCleanup(ctx, rr, obj)
 	}
 	provider, err := dbcontroller.ResolveForCurrent(
 		ctx,
@@ -417,9 +420,9 @@ func (m *Controller) cleanupAction(ctx context.Context, rr *odhtypes.Reconciliat
 	)
 	if err != nil {
 		if _, ok := errors.AsType[dbcontroller.ErrNotFound](err); ok {
-			return m.finishClaimCleanup(ctx, rr.Client, obj)
+			return m.finishClaimCleanup(ctx, rr, obj)
 		}
-		return err
+		return m.failClaimCleanup(ctx, rr, fmt.Errorf("resolving bound provider %q: %w", obj.Status.Provider, err))
 	}
 
 	pgClient, providerCfg, err := dbcontroller.NewClient(
@@ -466,34 +469,37 @@ func (m *Controller) cleanupAction(ctx context.Context, rr *odhtypes.Reconciliat
 
 	others, err := dbcontroller.ListDatabaseClaims(ctx, rr.Client)
 	if err != nil {
-		return fmt.Errorf("listing DatabaseClaims before database drop: %w", err)
+		return m.failClaimCleanup(ctx, rr, fmt.Errorf("listing DatabaseClaims before database drop: %w", err))
 	}
 
 	// Skip SchemaClaim listing when we would not drop anyway (e.g. Retain).
 	if !dbcontroller.ShouldDropClaimDatabase(obj, providerCfg.DBName, others, nil) {
-		return m.finishClaimCleanup(ctx, rr.Client, obj)
+		return m.finishClaimCleanup(ctx, rr, obj)
 	}
 	schemaClaims, err := dbcontroller.ListSchemaClaims(ctx, rr.Client)
 	if err != nil {
 		if !schemaClaimAPIUnavailable(err) {
-			return fmt.Errorf("listing SchemaClaims before database drop: %w", err)
+			return m.failClaimCleanup(ctx, rr, fmt.Errorf("listing SchemaClaims before database drop: %w", err))
 		}
 		// SchemaClaim CRD/API absent: nothing to protect.
 	} else if !dbcontroller.ShouldDropClaimDatabase(obj, providerCfg.DBName, others, schemaClaims) {
-		return m.finishClaimCleanup(ctx, rr.Client, obj)
+		return m.finishClaimCleanup(ctx, rr, obj)
 	}
 	if err := postgres.DropDatabase(ctx, pgClient, database); err != nil {
 		return m.failClaimCleanup(ctx, rr, fmt.Errorf("dropping database %q: %w", database, err))
 	}
-	return m.finishClaimCleanup(ctx, rr.Client, obj)
+	return m.finishClaimCleanup(ctx, rr, obj)
 }
 
 // failClaimCleanup records Provisioned=False with ReasonClaimCleanupFailed and
 // persists status before returning err. Deletion does not run ApplyStatus, so
 // the finalizer path must Status().Update itself or the blocker never appears
 // on a Terminating claim.
+//
+// Mark the condition directly: MarkClaimProvisioned would recreate the
+// dbclaim_provisioned series that cleanupAction already deleted.
 func (m *Controller) failClaimCleanup(ctx context.Context, rr *odhtypes.ReconciliationRequest, err error) error {
-	dbcontroller.MarkClaimProvisioned(rr, metav1.ConditionFalse,
+	rr.Conditions.Mark(ConditionProvisioned, metav1.ConditionFalse,
 		conditions.WithReason(dbcontroller.ReasonClaimCleanupFailed),
 		conditions.WithMessage(err.Error()))
 	claim, ok := rr.Instance.(*infraApi.DatabaseClaim)
@@ -648,13 +654,16 @@ func clientCertificateOutcome(err error) (reason string, apply, terminal bool) {
 
 func (m *Controller) finishClaimCleanup(
 	ctx context.Context,
-	cli client.Client,
+	rr *odhtypes.ReconciliationRequest,
 	claim *infraApi.DatabaseClaim,
 ) error {
-	if err := deleteClientCertificate(ctx, cli, claim, dbcontroller.OperatorNamespace(m.cfg)); err != nil {
-		return err
+	if err := deleteClientCertificate(ctx, rr.Client, claim, dbcontroller.OperatorNamespace(m.cfg)); err != nil {
+		return m.failClaimCleanup(ctx, rr, err)
 	}
-	return deleteClaimCredentialsSecret(ctx, cli, claim)
+	if err := deleteClaimCredentialsSecret(ctx, rr.Client, claim); err != nil {
+		return m.failClaimCleanup(ctx, rr, err)
+	}
+	return nil
 }
 
 func deleteClientCertificate(

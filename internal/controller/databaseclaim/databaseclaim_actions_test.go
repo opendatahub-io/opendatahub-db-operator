@@ -41,6 +41,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -584,6 +585,85 @@ func TestFinishHeldClientCertificateProvision(t *testing.T) {
 	g.Expect(provisioned.Message).To(ContainSubstring("issuance Secret is empty"))
 }
 
+func TestFinishHeldClientCertificateProvision_MarksHoldBeforeCertificateError(t *testing.T) {
+	g := NewWithT(t)
+	claim := &infraApi.DatabaseClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "analytics", Namespace: "app", UID: "claim-uid"},
+		Spec: infraApi.DatabaseClaimSpec{
+			Provider: infraApi.ProviderRef{Name: "internal"},
+			Database: "analytics",
+			Auth:     &infraApi.DatabaseClaimAuthSpec{Method: infraApi.DatabaseClaimAuthClientCertificate},
+		},
+		Status: infraApi.DatabaseClaimStatus{Provider: "internal"},
+	}
+	provider := &infraApi.DatabaseProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "internal", UID: "provider-uid"},
+		Spec: infraApi.DatabaseProviderSpec{
+			Type: infraApi.ProviderTypeInternal,
+			Internal: &infraApi.InternalProviderSpec{
+				TLS:        &infraApi.InternalProviderTLSSpec{},
+				ClientAuth: &infraApi.InternalProviderClientAuthSpec{},
+			},
+		},
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: claim.Name, Namespace: claim.Namespace},
+		Data: map[string][]byte{
+			postgres.SecretKeyTLSCert: []byte("kept-cert"),
+			postgres.SecretKeyTLSKey:  []byte("kept-key"),
+			postgres.SecretKeyUser:    []byte("role"),
+		},
+	}
+	scheme := claimTestScheme(t)
+	g.Expect(appsv1.AddToScheme(scheme)).To(Succeed())
+	base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(claim).Build()
+	forbidden := apierrors.NewForbidden(
+		schema.GroupResource{Resource: "configmaps"},
+		dbcontroller.InternalClientAuthConfigMapName(provider.Name),
+		errors.New("cannot read client CA"),
+	)
+	cli := interceptor.NewClient(base, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.ConfigMap); ok &&
+				key.Name == dbcontroller.InternalClientAuthConfigMapName(provider.Name) {
+				return forbidden
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	rr := claimTestRequest(t, cli, claim)
+	m := &Controller{Options: Options{
+		cfg: &moduleconfig.Config{OperatorNamespace: "odh-db-operator-system"},
+	}}
+	provisioner := DatabaseProvisioner{
+		Claim:             claim,
+		Provider:          provider,
+		ProviderConfig:    postgres.Config{Host: "postgres.example", Port: 5432, SSLRootCert: "server-ca"},
+		OperatorNamespace: "odh-db-operator-system",
+	}
+	held := claimerrors.PublishedClientCertificateHeld{
+		Cause: claimerrors.CertificateNotReady{Detail: "issuance Secret is empty"},
+	}
+
+	err := m.finishHeldClientCertificateProvision(t.Context(), rr, claim, provider, provisioner, secret, held)
+	g.Expect(err).To(HaveOccurred())
+	g.Expect(err.Error()).To(ContainSubstring("reading Internal client CA configuration"))
+	g.Expect(err.Error()).To(ContainSubstring("forbidden"))
+	var requeue odherrors.RequeueAfterError
+	g.Expect(errors.As(err, &requeue)).To(BeFalse(), "certificate apply errors must requeue with framework backoff")
+
+	g.Expect(rr.Resources).To(HaveLen(1), "Secret stays queued; Certificate apply did not run")
+	g.Expect(rr.Resources[0].GroupVersionKind()).To(Equal(gvk.Secret))
+	g.Expect(claim.Status.Connection.SecretRef.Name).To(Equal(claim.Name))
+	g.Expect(claim.Status.Connection.Host).To(Equal("postgres.example"))
+	provisioned := conditions.FindStatusCondition(claim, ConditionProvisioned)
+	g.Expect(provisioned).NotTo(BeNil())
+	g.Expect(provisioned.Status).To(Equal(metav1.ConditionTrue))
+	g.Expect(provisioned.Reason).To(Equal(dbcontroller.ReasonUserProvisioned))
+	g.Expect(provisioned.Message).To(ContainSubstring("still connect while issuance is blocked"))
+	g.Expect(provisioned.Message).To(ContainSubstring("issuance Secret is empty"))
+}
+
 func TestAddClientCertificateWaitsForInternalCARollout(t *testing.T) {
 	g := NewWithT(t)
 	ctx := t.Context()
@@ -839,6 +919,60 @@ func TestCleanupAction_DropRoleFailureKeepsCertificateAndReportsStatus(t *testin
 	g.Expect(provisioned.Status).To(Equal(metav1.ConditionFalse))
 	g.Expect(provisioned.Reason).To(Equal(dbcontroller.ReasonClaimCleanupFailed))
 	g.Expect(provisioned.Message).To(ContainSubstring(dropErr.Error()))
+}
+
+func TestCleanupAction_SecretDeleteForbiddenReportsClaimCleanupFailed(t *testing.T) {
+	g := NewWithT(t)
+	claim, provider, adminSecret := cleanupFixtures()
+	controllerutil.AddFinalizer(claim, FinalizerName)
+	role := dbcontroller.RoleNameForDatabaseClaim(claim)
+	credSecret := ownedCredentialsSecret(t, claim)
+	base := fake.NewClientBuilder().
+		WithScheme(claimTestScheme(t)).
+		WithObjects(provider, adminSecret, claim, credSecret).
+		WithStatusSubresource(claim).
+		Build()
+	forbidden := apierrors.NewForbidden(
+		schema.GroupResource{Resource: "secrets"},
+		credSecret.Name,
+		errors.New("cannot delete secrets"),
+	)
+	cli := interceptor.NewClient(base, interceptor.Funcs{
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if secret, ok := obj.(*corev1.Secret); ok &&
+				secret.Namespace == credSecret.Namespace && secret.Name == credSecret.Name {
+				return forbidden
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	})
+	pg := &cleanupPG{
+		databases: map[string]bool{"analytics": true},
+		roles:     map[string]bool{role: true},
+	}
+	rr := claimTestRequest(t, cli, claim)
+
+	t.Cleanup(func() { dbmetrics.PruneClaimMetrics(nil) })
+	dbmetrics.PruneClaimMetrics(nil)
+	dbmetrics.SetClaimProvisioned(infraApi.DatabaseClaimKind, claim.Namespace, claim.Name, true)
+
+	err := newCleanupController(pg).cleanupAction(context.Background(), rr)
+	g.Expect(err).To(HaveOccurred())
+	g.Expect(err.Error()).To(ContainSubstring("deleting credentials Secret"))
+	g.Expect(err.Error()).To(ContainSubstring("forbidden"))
+	g.Expect(pg.droppedRoles).To(Equal([]string{role}), "role drop must succeed before Secret cleanup fails")
+
+	fresh := &infraApi.DatabaseClaim{}
+	g.Expect(cli.Get(context.Background(), client.ObjectKeyFromObject(claim), fresh)).To(Succeed())
+	g.Expect(controllerutil.ContainsFinalizer(fresh, FinalizerName)).To(BeTrue(),
+		"cleanup must keep the finalizer while credentials Secret deletion fails")
+	provisioned := conditions.FindStatusCondition(fresh, ConditionProvisioned)
+	g.Expect(provisioned).NotTo(BeNil())
+	g.Expect(provisioned.Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(provisioned.Reason).To(Equal(dbcontroller.ReasonClaimCleanupFailed))
+	g.Expect(provisioned.Message).To(ContainSubstring("deleting credentials Secret"))
+	g.Expect(testutil.GatherAndCount(ctrlmetrics.Registry, "dbclaim_provisioned")).To(Equal(0),
+		"cleanup failure status must not recreate the deleted provisioned series")
 }
 
 func TestCleanupAction_DeletesOwnerlessIssuanceSecretWhenCertificateGone(t *testing.T) {
